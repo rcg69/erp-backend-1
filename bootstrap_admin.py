@@ -4,7 +4,7 @@ import sys
 from sqlalchemy import text
 
 from database import SessionLocal
-from service.password_service import hash_password
+from services.password_service import hash_password
 
 
 def main() -> None:
@@ -23,7 +23,7 @@ def main() -> None:
 
         existing_admin = db.execute(
             text("SELECT id FROM users WHERE role_id = :role_id LIMIT 1"),
-            {"role_id": role["id"]},
+            {"role_id": role["role_id"]},
         ).first()
         if existing_admin:
             raise SystemExit("An admin already exists; refusing to create another bootstrap admin")

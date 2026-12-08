@@ -14,7 +14,8 @@ from api.student_api import router as student_router
 from api.user_api import router as user_create_router
 from api.user_details_api import router as user_details_router
 from api.user_image_api import router as user_image_router
-from database import ensure_database_schema
+from database import SessionLocal, ensure_database_schema
+from services.bootstrap_service import ensure_bootstrap_admin
 from api.subject_api import router as subject_router
 from api.exam_api import router as exam_router
 app = FastAPI(
@@ -27,6 +28,11 @@ app.add_middleware(RequestIDMiddleware)
 @app.on_event("startup")
 def initialize_database():
     ensure_database_schema()
+    db = SessionLocal()
+    try:
+        ensure_bootstrap_admin(db)
+    finally:
+        db.close()
 
 app.add_middleware(
     CORSMiddleware,
