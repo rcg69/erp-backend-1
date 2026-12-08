@@ -316,9 +316,10 @@ def _upsert_user_details(
     )
 
 
-def seed_demo_data() -> dict[str, int]:
-    ensure_database_schema()
-    ensure_bootstrap_admin_from_database()
+def seed_demo_data(*, prepare_database: bool = True) -> dict[str, int]:
+    if prepare_database:
+        ensure_database_schema()
+        ensure_bootstrap_admin_from_database()
     counts: dict[str, int] = {}
     today = date.today()
     academic_year = DEMO_ACADEMIC_YEAR

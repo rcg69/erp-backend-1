@@ -1,3 +1,6 @@
+import logging
+import threading
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from exceptions.handlers import register_exception_handlers
@@ -16,6 +19,10 @@ from api.user_details_api import router as user_details_router
 from api.user_image_api import router as user_image_router
 from api.subject_api import router as subject_router
 from api.exam_api import router as exam_router
+from database import SessionLocal, ensure_database_schema
+from services.bootstrap_service import ensure_bootstrap_admin
+
+logger = logging.getLogger(__name__)
 app = FastAPI(
     title="Student ERP API"
 )
@@ -25,11 +32,31 @@ app.add_middleware(RequestIDMiddleware)
 
 @app.on_event("startup")
 def initialize_database():
-    # Reconcile the demo dataset on every application startup after the DB is reachable.
-    # The seeder is idempotent: existing rows are reused and missing rows are added.
-    from seed_demo_data import seed_demo_data
+    # Keep schema/admin setup on the startup path, then let the HTTP server bind
+    # before the larger idempotent demo-data reconciliation begins.
+    ensure_database_schema()
+    db = SessionLocal()
+    try:
+        ensure_bootstrap_admin(db)
+    finally:
+        db.close()
 
-    seed_demo_data()
+    def seed_demo_data_in_background():
+        try:
+            from seed_demo_data import seed_demo_data
+
+            counts = seed_demo_data(prepare_database=False)
+            logger.info("Demo data reconciliation completed: %s", counts)
+        except Exception:
+            logger.exception("Demo data reconciliation failed during startup")
+
+    # Per-row inserts can take long enough to trip Render's port scan if run
+    # synchronously in FastAPI's startup hook.
+    threading.Thread(
+        target=seed_demo_data_in_background,
+        name="demo-data-seeder",
+        daemon=True,
+    ).start()
 
 app.add_middleware(
     CORSMiddleware,
