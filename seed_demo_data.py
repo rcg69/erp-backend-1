@@ -1,6 +1,7 @@
 """Seed a database with a coherent, idempotent client demo dataset.
 
-Run only against a dedicated demo database after setting DATABASE_URL:
+The server calls this idempotent seeder after connecting to the database on
+every application startup. To run it manually against a dedicated demo database:
     python seed_demo_data.py --confirm-demo-db
 
 This script only inserts missing demo records. Existing records are reused
@@ -8,6 +9,7 @@ without being overwritten, and unrelated school records are left untouched.
 """
 
 import argparse
+import random
 import re
 import struct
 import zlib
@@ -59,6 +61,22 @@ STAFF = [
     ("Rohan Mehta", "DEMO-ST-02", "staff02@example.com", "demo_staff02", (37, 140, 125)),
     ("Meera Nair", "DEMO-ST-03", "staff03@example.com", "demo_staff03", (150, 90, 170)),
     ("Kabir Shah", "DEMO-ST-04", "staff04@example.com", "demo_staff04", (220, 135, 65)),
+    ("Nisha Iyer", "DEMO-ST-05", "staff05@example.com", "demo_staff05", (92, 130, 190)),
+    ("Vikram Rao", "DEMO-ST-06", "staff06@example.com", "demo_staff06", (180, 105, 95)),
+    ("Pooja Menon", "DEMO-ST-07", "staff07@example.com", "demo_staff07", (65, 155, 135)),
+    ("Arjun Nair", "DEMO-ST-08", "staff08@example.com", "demo_staff08", (135, 115, 185)),
+    ("Kavya Shah", "DEMO-ST-09", "staff09@example.com", "demo_staff09", (205, 145, 75)),
+    ("Rahul Das", "DEMO-ST-10", "staff10@example.com", "demo_staff10", (75, 145, 175)),
+    ("Sneha Reddy", "DEMO-ST-11", "staff11@example.com", "demo_staff11", (190, 115, 145)),
+    ("Aditya Bose", "DEMO-ST-12", "staff12@example.com", "demo_staff12", (100, 160, 100)),
+    ("Ira Thomas", "DEMO-ST-13", "staff13@example.com", "demo_staff13", (160, 125, 85)),
+    ("Karan Joshi", "DEMO-ST-14", "staff14@example.com", "demo_staff14", (85, 125, 180)),
+    ("Maya Kapoor", "DEMO-ST-15", "staff15@example.com", "demo_staff15", (175, 105, 160)),
+    ("Sahil Verma", "DEMO-ST-16", "staff16@example.com", "demo_staff16", (110, 150, 190)),
+    ("Tara Patel", "DEMO-ST-17", "staff17@example.com", "demo_staff17", (195, 135, 105)),
+    ("Neel Kulkarni", "DEMO-ST-18", "staff18@example.com", "demo_staff18", (90, 165, 145)),
+    ("Zara Ali", "DEMO-ST-19", "staff19@example.com", "demo_staff19", (155, 115, 195)),
+    ("Dev Malhotra", "DEMO-ST-20", "staff20@example.com", "demo_staff20", (210, 125, 90)),
 ]
 
 SUBJECTS = [
@@ -304,6 +322,7 @@ def seed_demo_data() -> dict[str, int]:
     counts: dict[str, int] = {}
     today = date.today()
     academic_year = DEMO_ACADEMIC_YEAR
+    demo_password_hash = hash_password(DEMO_PASSWORD)
 
     with engine.begin() as conn:
         conn.execute(text("SELECT pg_advisory_xact_lock(:lock_id)"), {"lock_id": LOCK_ID})
@@ -323,7 +342,14 @@ def seed_demo_data() -> dict[str, int]:
         upcoming_school_days = _upcoming_school_days(reference_date, 5)
         session_dates = school_days + upcoming_school_days
         section_names = ("A", "B") if legacy_seed else ("DEMO-A", "DEMO-B")
-        grade_names = ("8", "9") if legacy_seed else ("8-Demo", "9-Demo")
+        grade_names = (
+            ("8", "9", "1", "2", "3", "4", "5", "6", "7", "10")
+            if legacy_seed
+            else (
+                "8-Demo", "9-Demo", "1-Demo", "2-Demo", "3-Demo",
+                "4-Demo", "5-Demo", "6-Demo", "7-Demo", "10-Demo",
+            )
+        )
 
         role_rows = conn.execute(text("SELECT role_id, lower(role_name) AS role_name FROM roles")).mappings().all()
         role_ids = {row["role_name"]: row["role_id"] for row in role_rows}
@@ -360,7 +386,7 @@ def seed_demo_data() -> dict[str, int]:
                 {
                     "email": email,
                     "username": username,
-                    "password_hash": hash_password(DEMO_PASSWORD),
+                        "password_hash": demo_password_hash,
                     "person_id": staff_id,
                     "role_id": role_ids["staff"],
                 },
@@ -417,7 +443,8 @@ def seed_demo_data() -> dict[str, int]:
         class_index = 0
         for grade_name in grade_names:
             for section_name in section_names:
-                homeroom_staff = staff_ids[class_index % len(staff_ids)]
+                # Give each of the 20 demo classes its own homeroom teacher.
+                homeroom_staff = staff_ids[class_index]
                 grade_id = _insert_id(
                     conn,
                     """
@@ -462,13 +489,24 @@ def seed_demo_data() -> dict[str, int]:
         admin_user_id = int(admin["id"])
 
         student_counter = 0
+        next_student_account_number = 17
         student_user_ids: list[int] = []
-        for class_item in classes:
+        for class_index, class_item in enumerate(classes):
             grade_label = class_item["grade"]
             section_label = class_item["section"]
-            for seat in range(4):
+            for seat in range(20):
                 student_counter += 1
-                name, guardian = STUDENT_NAMES[student_counter - 1]
+                if class_index < 4 and seat < 4:
+                    account_number = class_index * 4 + seat + 1
+                else:
+                    account_number = next_student_account_number
+                    next_student_account_number += 1
+                first_name, guardian = STUDENT_NAMES[(student_counter - 1) % len(STUDENT_NAMES)]
+                name = (
+                    first_name
+                    if account_number <= len(STUDENT_NAMES)
+                    else f"{first_name} {student_counter:03d}"
+                )
                 roll_number = (
                     f"D{grade_label}{section_label}-{seat + 1:02d}"
                     if legacy_seed
@@ -496,8 +534,8 @@ def seed_demo_data() -> dict[str, int]:
                         "section": section_label,
                     },
                 )
-                email = f"student{student_counter:02d}@example.com"
-                username = f"demo_student{student_counter:02d}"
+                email = f"student{account_number:03d}@example.com"
+                username = f"demo_student{account_number:03d}"
                 user_id = _insert_id(
                     conn,
                     """
@@ -508,7 +546,7 @@ def seed_demo_data() -> dict[str, int]:
                     {
                         "email": email,
                         "username": username,
-                        "password_hash": hash_password(DEMO_PASSWORD),
+                        "password_hash": demo_password_hash,
                         "person_id": student_id,
                         "role_id": role_ids["student"],
                     },
@@ -538,7 +576,7 @@ def seed_demo_data() -> dict[str, int]:
                     phone=phone,
                     image_id=image_id,
                     gender=("Female" if student_counter % 2 == 0 else "Male"),
-                    date_of_birth=date(2012 - (int(grade_label[0]) - 8), 6, 15),
+                    date_of_birth=date(2020 - int(re.match(r"\d+", grade_label).group()), 6, 15),
                     parent_name=guardian,
                     parent_phone=f"+91 90000 003{student_counter:02d}",
                 )
@@ -567,12 +605,13 @@ def seed_demo_data() -> dict[str, int]:
             _ensure_demo_log(conn, user_id, "Demo account created")
 
         timetable_by_class: dict[tuple[int, int], list[dict[str, Any]]] = {}
+        teacher_random = random.Random(20261209)
         for class_idx, class_item in enumerate(classes):
             class_slots: list[dict[str, Any]] = []
             for weekday in range(1, 6):
                 for period_index, (start_time, end_time) in enumerate(PERIODS):
                     subject_idx = (period_index + weekday + class_idx) % len(subject_ids)
-                    teacher_idx = subject_idx % len(staff_ids)
+                    teacher_idx = teacher_random.randrange(len(staff_ids))
                     timetable_id = _insert_id(
                         conn,
                         """
@@ -771,7 +810,7 @@ def seed_demo_data() -> dict[str, int]:
                         )
                         audit_counter += 1
         counts["exams"] = exam_counter
-        counts["exam_students"] = len(classes) * 4
+        counts["exam_students"] = len(classes) * 20
         counts["exam_subjects"] = exam_subject_counter
         counts["student_marks"] = marks_counter
         counts["student_marks_audit"] = audit_counter
