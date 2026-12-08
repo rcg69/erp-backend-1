@@ -1,13 +1,14 @@
-"""Seed a fresh ERP database with a coherent, rerunnable client demo dataset.
+"""Seed a database with a coherent, idempotent client demo dataset.
 
 Run only against a dedicated demo database after setting DATABASE_URL:
     python seed_demo_data.py --confirm-demo-db
 
-This script inserts records only. It refuses to run if school/demo tables
-already contain data and never deletes or overwrites existing rows.
+This script only inserts missing demo records. Existing records are reused
+without being overwritten, and unrelated school records are left untouched.
 """
 
 import argparse
+import re
 import struct
 import zlib
 from datetime import date, time, timedelta
@@ -21,27 +22,37 @@ from services.bootstrap_service import ensure_bootstrap_admin
 from services.password_service import hash_password
 
 
-SEED_MARKER = "DEMO_DATA_SEED_V1"
+LEGACY_SEED_MARKER = "DEMO_DATA_SEED_V1"
+SEED_MARKER = "DEMO_DATA_SEED_V2"
 LOCK_ID = 741852964
 DEMO_PASSWORD = "DemoAccess123!"
+DEMO_ACADEMIC_YEAR = "2026-2027"
 
-SEED_TABLES = (
-    "sections",
-    "staff",
-    "subjects",
-    "grades",
-    "students",
-    "profile_images",
-    "timetables",
-    "class_sessions",
-    "attendance",
-    "exams",
-    "exam_students",
-    "exam_subjects",
-    "student_marks",
-    "student_marks_audit",
-    "access_logs",
-)
+TABLE_LOOKUPS = {
+    "sections": (("section",),),
+    "staff": (("number",),),
+    "subjects": (("code",), ("name",)),
+    "grades": (("academic_year", "grade", "section_id"),),
+    "students": (("roll_number", "grade", "section"),),
+    "users": (("email",), ("username",)),
+    "profile_images": (("user_id",),),
+    "timetables": (("grade_id", "section_id", "day_of_week", "period_number"),),
+    "class_sessions": (("timetable_id", "session_date"),),
+    "exams": (("name", "academic_year", "grade_id", "section_id"),),
+    "exam_subjects": (("exam_id", "subject_id"),),
+    "student_marks": (("exam_subject_id", "student_id"),),
+}
+NORMALIZED_LOOKUPS = {
+    "students": (
+        "LOWER(TRIM(roll_number)) = LOWER(TRIM(:roll_number)) AND "
+        "LOWER(TRIM(grade)) = LOWER(TRIM(:grade)) AND "
+        "LOWER(TRIM(section)) = LOWER(TRIM(:section))",
+    ),
+    "users": (
+        "LOWER(TRIM(email)) = LOWER(TRIM(:email))",
+        "LOWER(TRIM(username)) = LOWER(TRIM(:username))",
+    ),
+}
 
 STAFF = [
     ("Ananya Rao", "DEMO-ST-01", "staff01@example.com", "demo_staff01", (49, 96, 160)),
@@ -103,11 +114,6 @@ def _avatar_png(color: tuple[int, int, int]) -> bytes:
     )
 
 
-def _academic_year(today: date) -> str:
-    start_year = today.year if today.month >= 6 else today.year - 1
-    return f"{start_year}-{start_year + 1}"
-
-
 def _recent_school_days(end_date: date, count: int) -> list[date]:
     days: list[date] = []
     current = end_date
@@ -118,32 +124,110 @@ def _recent_school_days(end_date: date, count: int) -> list[date]:
     return list(reversed(days))
 
 
-def _insert_id(conn: Connection, statement: str, params: dict[str, Any]) -> int:
-    return int(conn.execute(text(statement), params).scalar_one())
+def _upcoming_school_days(start_date: date, count: int) -> list[date]:
+    days: list[date] = []
+    current = start_date + timedelta(days=1)
+    while len(days) < count:
+        if current.isoweekday() <= 5:
+            days.append(current)
+        current += timedelta(days=1)
+    return days
 
 
-def _ensure_fresh_demo_database(conn: Connection) -> None:
-    marker_exists = conn.execute(
-        text("SELECT 1 FROM access_logs WHERE action = :marker LIMIT 1"),
-        {"marker": SEED_MARKER},
-    ).first()
-    if marker_exists:
-        raise RuntimeError("Demo data is already seeded; no changes were made.")
-
-    non_admin_users = conn.execute(
-        text("SELECT email FROM users WHERE lower(email) <> 'admin@gmail.com' LIMIT 1")
-    ).first()
-    if non_admin_users:
-        raise RuntimeError(
-            "This database already has user accounts. Seed only a fresh demo database."
+def _find_existing_id(
+    conn: Connection,
+    table: str,
+    params: dict[str, Any],
+) -> int | None:
+    normalized = NORMALIZED_LOOKUPS.get(table, ())
+    if table == "students" and {"roll_number", "grade", "section"}.issubset(params):
+        candidates = (normalized[0],)
+    elif table == "users":
+        candidates = tuple(
+            predicate
+            for predicate, key in zip(normalized, ("email", "username"))
+            if key in params
+        )
+    else:
+        candidates = tuple(
+            " AND ".join(f"{key} = :{key}" for key in keys)
+            for keys in TABLE_LOOKUPS.get(table, ())
+            if all(key in params for key in keys)
         )
 
-    for table in SEED_TABLES:
-        if conn.execute(text(f"SELECT EXISTS (SELECT 1 FROM {table})")).scalar():
-            raise RuntimeError(
-                f"Table '{table}' already contains data. No demo rows were added. "
-                "Use a fresh demo database to keep real school data separate."
-            )
+    for predicate in candidates:
+        found = conn.execute(
+            text(f"SELECT id FROM {table} WHERE {predicate} LIMIT 1"), params
+        ).scalar()
+        if found is not None:
+            return int(found)
+    return None
+
+
+def _insert_id(conn: Connection, statement: str, params: dict[str, Any]) -> int:
+    """Return the natural-key match or insert the missing row once."""
+    table_match = re.search(r"INSERT\s+INTO\s+([a-z_]+)", statement, re.IGNORECASE)
+    if not table_match:
+        raise ValueError("Expected an INSERT statement with a table name")
+    table = table_match.group(1).lower()
+    existing_id = _find_existing_id(conn, table, params)
+    if existing_id is not None:
+        return existing_id
+
+    safe_statement = re.sub(
+        r"RETURNING\s+id\s*$",
+        "ON CONFLICT DO NOTHING RETURNING id",
+        statement.strip(),
+        flags=re.IGNORECASE,
+    )
+    inserted_id = conn.execute(text(safe_statement), params).scalar()
+    if inserted_id is not None:
+        return int(inserted_id)
+
+    # A concurrent writer may have inserted the same natural key meanwhile.
+    existing_id = _find_existing_id(conn, table, params)
+    if existing_id is None:
+        raise RuntimeError(f"Could not insert or locate the demo row in {table}.")
+    return existing_id
+
+
+def _insert_once(conn: Connection, statement: str, params: dict[str, Any]) -> bool:
+    """Run an INSERT with database uniqueness as the skip-if-present guard."""
+    safe_statement = statement.rstrip().rstrip(";") + " ON CONFLICT DO NOTHING"
+    result = conn.execute(text(safe_statement), params)
+    return result.rowcount == 1
+
+
+def _ensure_demo_log(conn: Connection, user_id: int, action: str) -> bool:
+    exists = conn.execute(
+        text("SELECT 1 FROM access_logs WHERE user_id = :user_id AND action = :action LIMIT 1"),
+        {"user_id": user_id, "action": action},
+    ).first()
+    if exists:
+        return False
+    conn.execute(
+        text("INSERT INTO access_logs (user_id, action) VALUES (:user_id, :action)"),
+        {"user_id": user_id, "action": action},
+    )
+    return True
+
+
+def _ensure_user_matches(
+    conn: Connection,
+    *,
+    user_id: int,
+    role_id: int,
+    person_id: int,
+) -> None:
+    row = conn.execute(
+        text("SELECT role_id, person_id FROM users WHERE id = :user_id"),
+        {"user_id": user_id},
+    ).mappings().first()
+    if not row or row["role_id"] != role_id or row["person_id"] != person_id:
+        raise RuntimeError(
+            "A demo login email or username is already attached to a different account. "
+            "Resolve that account conflict before seeding."
+        )
 
 
 def _upsert_user_details(
@@ -177,7 +261,27 @@ def _upsert_user_details(
                 'Hyderabad', 'Telangana', '500001', 'India', TRUE,
                 'Hyderabad', 'Hyderabad', 'Telangana', '500001', 'India'
             )
-            ON CONFLICT (user_id) DO NOTHING
+            ON CONFLICT (user_id) DO UPDATE SET
+                image_id = COALESCE(user_details.image_id, EXCLUDED.image_id),
+                full_name = COALESCE(user_details.full_name, EXCLUDED.full_name),
+                gender = COALESCE(user_details.gender, EXCLUDED.gender),
+                date_of_birth = COALESCE(user_details.date_of_birth, EXCLUDED.date_of_birth),
+                nationality = COALESCE(user_details.nationality, EXCLUDED.nationality),
+                mother_tongue = COALESCE(user_details.mother_tongue, EXCLUDED.mother_tongue),
+                mobile_number = COALESCE(user_details.mobile_number, EXCLUDED.mobile_number),
+                email_address = COALESCE(user_details.email_address, EXCLUDED.email_address),
+                father_name = COALESCE(user_details.father_name, EXCLUDED.father_name),
+                father_mobile_number = COALESCE(user_details.father_mobile_number, EXCLUDED.father_mobile_number),
+                present_village_town_city = COALESCE(user_details.present_village_town_city, EXCLUDED.present_village_town_city),
+                present_district = COALESCE(user_details.present_district, EXCLUDED.present_district),
+                present_state = COALESCE(user_details.present_state, EXCLUDED.present_state),
+                present_pin_code = COALESCE(user_details.present_pin_code, EXCLUDED.present_pin_code),
+                present_country = COALESCE(user_details.present_country, EXCLUDED.present_country),
+                permanent_village_town_city = COALESCE(user_details.permanent_village_town_city, EXCLUDED.permanent_village_town_city),
+                permanent_district = COALESCE(user_details.permanent_district, EXCLUDED.permanent_district),
+                permanent_state = COALESCE(user_details.permanent_state, EXCLUDED.permanent_state),
+                permanent_pin_code = COALESCE(user_details.permanent_pin_code, EXCLUDED.permanent_pin_code),
+                permanent_country = COALESCE(user_details.permanent_country, EXCLUDED.permanent_country)
             """
         ),
         {
@@ -196,21 +300,30 @@ def _upsert_user_details(
 
 def seed_demo_data() -> dict[str, int]:
     ensure_database_schema()
-
-    # Check the target before creating even the bootstrap account.
-    with engine.begin() as conn:
-        conn.execute(text("SELECT pg_advisory_xact_lock(:lock_id)"), {"lock_id": LOCK_ID})
-        _ensure_fresh_demo_database(conn)
-
     ensure_bootstrap_admin_from_database()
     counts: dict[str, int] = {}
     today = date.today()
-    academic_year = _academic_year(today)
-    school_days = _recent_school_days(today, 10)
+    academic_year = DEMO_ACADEMIC_YEAR
 
     with engine.begin() as conn:
         conn.execute(text("SELECT pg_advisory_xact_lock(:lock_id)"), {"lock_id": LOCK_ID})
-        _ensure_fresh_demo_database(conn)
+        legacy_marker = conn.execute(
+            text("SELECT created_at FROM access_logs WHERE action = :marker LIMIT 1"),
+            {"marker": LEGACY_SEED_MARKER},
+        ).mappings().first()
+        current_marker = conn.execute(
+            text("SELECT created_at FROM access_logs WHERE action = :marker LIMIT 1"),
+            {"marker": SEED_MARKER},
+        ).mappings().first()
+        legacy_seed = legacy_marker is not None
+        reference_marker = legacy_marker if legacy_seed else current_marker
+        reference_marker = reference_marker or current_marker or legacy_marker
+        reference_date = reference_marker["created_at"].date() if reference_marker else today
+        school_days = _recent_school_days(reference_date, 10)
+        upcoming_school_days = _upcoming_school_days(reference_date, 5)
+        session_dates = school_days + upcoming_school_days
+        section_names = ("A", "B") if legacy_seed else ("DEMO-A", "DEMO-B")
+        grade_names = ("8", "9") if legacy_seed else ("8-Demo", "9-Demo")
 
         role_rows = conn.execute(text("SELECT role_id, lower(role_name) AS role_name FROM roles")).mappings().all()
         role_ids = {row["role_name"]: row["role_id"] for row in role_rows}
@@ -220,7 +333,7 @@ def seed_demo_data() -> dict[str, int]:
             raise RuntimeError("Required admin, staff, and student roles are missing.")
 
         section_ids: dict[str, int] = {}
-        for section_name in ("A", "B"):
+        for section_name in section_names:
             section_ids[section_name] = _insert_id(
                 conn,
                 "INSERT INTO sections (section) VALUES (:section) RETURNING id",
@@ -253,6 +366,12 @@ def seed_demo_data() -> dict[str, int]:
                 },
             )
             staff_user_ids.append(user_id)
+            _ensure_user_matches(
+                conn,
+                user_id=user_id,
+                role_id=role_ids["staff"],
+                person_id=staff_id,
+            )
             image_id = _insert_id(
                 conn,
                 """
@@ -296,8 +415,8 @@ def seed_demo_data() -> dict[str, int]:
 
         classes: list[dict[str, Any]] = []
         class_index = 0
-        for grade_name in ("8", "9"):
-            for section_name in ("A", "B"):
+        for grade_name in grade_names:
+            for section_name in section_names:
                 homeroom_staff = staff_ids[class_index % len(staff_ids)]
                 grade_id = _insert_id(
                     conn,
@@ -331,13 +450,15 @@ def seed_demo_data() -> dict[str, int]:
                 """
                 SELECT u.id, u.role_id
                 FROM users u
-                WHERE lower(u.email) = 'admin@gmail.com'
+                WHERE u.role_id = :admin_role_id
+                ORDER BY u.id
                 LIMIT 1
                 """
-            )
+            ),
+            {"admin_role_id": role_ids["admin"]},
         ).mappings().first()
-        if not admin or admin["role_id"] != role_ids["admin"]:
-            raise RuntimeError("Expected the initial admin account admin@gmail.com was not found.")
+        if not admin:
+            raise RuntimeError("No admin account exists to own demo exam and audit records.")
         admin_user_id = int(admin["id"])
 
         student_counter = 0
@@ -348,7 +469,11 @@ def seed_demo_data() -> dict[str, int]:
             for seat in range(4):
                 student_counter += 1
                 name, guardian = STUDENT_NAMES[student_counter - 1]
-                roll_number = f"D{grade_label}{section_label}-{seat + 1:02d}"
+                roll_number = (
+                    f"D{grade_label}{section_label}-{seat + 1:02d}"
+                    if legacy_seed
+                    else f"D-{grade_label}-{section_label}-{seat + 1:02d}"
+                )
                 phone = f"+91 90000 002{student_counter:02d}"
                 student_id = _insert_id(
                     conn,
@@ -413,7 +538,7 @@ def seed_demo_data() -> dict[str, int]:
                     phone=phone,
                     image_id=image_id,
                     gender=("Female" if student_counter % 2 == 0 else "Male"),
-                    date_of_birth=date(2012 - (int(grade_label) - 8), 6, 15),
+                    date_of_birth=date(2012 - (int(grade_label[0]) - 8), 6, 15),
                     parent_name=guardian,
                     parent_phone=f"+91 90000 003{student_counter:02d}",
                 )
@@ -421,21 +546,25 @@ def seed_demo_data() -> dict[str, int]:
                     {"id": student_id, "name": name, "user_id": user_id}
                 )
                 student_user_ids.append(user_id)
+                _ensure_user_matches(
+                    conn,
+                    user_id=user_id,
+                    role_id=role_ids["student"],
+                    person_id=student_id,
+                )
         counts["students"] = student_counter
         counts["student_users"] = len(student_user_ids)
         counts["users"] = 1 + len(staff_user_ids) + len(student_user_ids)
         counts["user_details"] = counts["users"]
 
-        for email in ("admin@gmail.com",):
-            conn.execute(
-                text("INSERT INTO access_logs (user_id, action) VALUES (:user_id, :action)"),
-                {"user_id": admin_user_id, "action": f"Demo admin account ready: {email}"},
-            )
+        admin_log = (
+            "Demo admin account ready: admin@gmail.com"
+            if legacy_seed
+            else "Demo admin account ready"
+        )
+        _ensure_demo_log(conn, admin_user_id, admin_log)
         for user_id in staff_user_ids + student_user_ids:
-            conn.execute(
-                text("INSERT INTO access_logs (user_id, action) VALUES (:user_id, :action)"),
-                {"user_id": user_id, "action": "Demo account created"},
-            )
+            _ensure_demo_log(conn, user_id, "Demo account created")
 
         timetable_by_class: dict[tuple[int, int], list[dict[str, Any]]] = {}
         for class_idx, class_item in enumerate(classes):
@@ -487,9 +616,10 @@ def seed_demo_data() -> dict[str, int]:
         attendance_statuses = ("PRESENT", "PRESENT", "PRESENT", "LATE", "ABSENT", "EXCUSED")
         for class_idx, class_item in enumerate(classes):
             slots = timetable_by_class[(class_item["grade_id"], class_item["section_id"])]
-            for school_day_idx, session_date in enumerate(school_days):
+            for school_day_idx, session_date in enumerate(session_dates):
                 todays_slots = [slot for slot in slots if slot["weekday"] == session_date.isoweekday()]
                 for slot in todays_slots:
+                    is_conducted = session_date <= reference_date
                     session_id = _insert_id(
                         conn,
                         """
@@ -498,7 +628,7 @@ def seed_demo_data() -> dict[str, int]:
                             is_conducted, remarks
                         ) VALUES (
                             :timetable_id, :subject_id, :staff_id, :session_date,
-                            TRUE, 'Demo lesson completed'
+                            :is_conducted, :remarks
                         ) RETURNING id
                         """,
                         {
@@ -506,18 +636,21 @@ def seed_demo_data() -> dict[str, int]:
                             "subject_id": slot["subject_id"],
                             "staff_id": slot["staff_id"],
                             "session_date": session_date,
+                            "is_conducted": is_conducted,
+                            "remarks": "Demo lesson completed" if is_conducted else "Upcoming demo lesson",
                         },
                     )
                     session_counter += 1
+                    if not is_conducted:
+                        continue
                     for student_idx, student in enumerate(class_item["students"]):
                         status = attendance_statuses[(school_day_idx + slot["period"] + student_idx) % len(attendance_statuses)]
-                        conn.execute(
-                            text(
-                                """
-                                INSERT INTO attendance (session_id, student_id, academic_year, status, remarks)
-                                VALUES (:session_id, :student_id, :academic_year, :status, :remarks)
-                                """
-                            ),
+                        _insert_once(
+                            conn,
+                            """
+                            INSERT INTO attendance (session_id, student_id, academic_year, status, remarks)
+                            VALUES (:session_id, :student_id, :academic_year, :status, :remarks)
+                            """,
                             {
                                 "session_id": session_id,
                                 "student_id": student["id"],
@@ -547,7 +680,11 @@ def seed_demo_data() -> dict[str, int]:
                 ) RETURNING id
                 """,
                 {
-                    "name": f"Term 1 Assessment - Grade {class_item['grade']}{class_item['section']}",
+                    "name": (
+                        f"Term 1 Assessment - Grade {class_item['grade']}{class_item['section']}"
+                        if legacy_seed
+                        else f"Demo Term 1 Assessment - Grade {class_item['grade']} {class_item['section']}"
+                    ),
                     "academic_year": academic_year,
                     "grade_id": class_item["grade_id"],
                     "grade_name": class_item["grade"],
@@ -561,8 +698,9 @@ def seed_demo_data() -> dict[str, int]:
             )
             exam_counter += 1
             for student in class_item["students"]:
-                conn.execute(
-                    text("INSERT INTO exam_students (exam_id, student_id) VALUES (:exam_id, :student_id)"),
+                _insert_once(
+                    conn,
+                    "INSERT INTO exam_students (exam_id, student_id) VALUES (:exam_id, :student_id)",
                     {"exam_id": exam_id, "student_id": student["id"]},
                 )
             for subject_idx, subject_id in enumerate(subject_ids):
@@ -608,25 +746,30 @@ def seed_demo_data() -> dict[str, int]:
                         },
                     )
                     marks_counter += 1
-                    conn.execute(
-                        text(
-                            """
-                            INSERT INTO student_marks_audit (
-                                student_mark_id, action, new_marks, new_is_absent,
-                                new_remarks, changed_by
-                            ) VALUES (
-                                :student_mark_id, 'created', :new_marks, FALSE,
-                                'Demo result', :changed_by
-                            )
-                            """
-                        ),
-                        {
-                            "student_mark_id": student_mark_id,
-                            "new_marks": score,
-                            "changed_by": admin_user_id,
-                        },
-                    )
-                    audit_counter += 1
+                    has_audit = conn.execute(
+                        text("SELECT 1 FROM student_marks_audit WHERE student_mark_id = :id LIMIT 1"),
+                        {"id": student_mark_id},
+                    ).first()
+                    if not has_audit:
+                        conn.execute(
+                            text(
+                                """
+                                INSERT INTO student_marks_audit (
+                                    student_mark_id, action, new_marks, new_is_absent,
+                                    new_remarks, changed_by
+                                ) VALUES (
+                                    :student_mark_id, 'created', :new_marks, FALSE,
+                                    'Demo result', :changed_by
+                                )
+                                """
+                            ),
+                            {
+                                "student_mark_id": student_mark_id,
+                                "new_marks": score,
+                                "changed_by": admin_user_id,
+                            },
+                        )
+                        audit_counter += 1
         counts["exams"] = exam_counter
         counts["exam_students"] = len(classes) * 4
         counts["exam_subjects"] = exam_subject_counter
@@ -637,10 +780,7 @@ def seed_demo_data() -> dict[str, int]:
         counts["refresh_tokens"] = 0
         counts["password_reset_tokens"] = 0
 
-        conn.execute(
-            text("INSERT INTO access_logs (user_id, action) VALUES (:user_id, :action)"),
-            {"user_id": admin_user_id, "action": SEED_MARKER},
-        )
+        _ensure_demo_log(conn, admin_user_id, SEED_MARKER)
 
     return counts
 
@@ -657,7 +797,7 @@ def ensure_bootstrap_admin_from_database() -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Seed a fresh ERP database with client demo records.")
+    parser = argparse.ArgumentParser(description="Add missing ERP demo records without overwriting existing data.")
     parser.add_argument(
         "--confirm-demo-db",
         action="store_true",
@@ -676,7 +816,7 @@ def main() -> None:
     except RuntimeError as exc:
         raise SystemExit(str(exc)) from exc
 
-    print("Demo data was inserted successfully:")
+    print("Demo data is ready. Existing rows were reused; missing rows were added.")
     for table, count in counts.items():
         print(f"  {table}: {count}")
     print(f"\nDemo staff/student password: {DEMO_PASSWORD}")
